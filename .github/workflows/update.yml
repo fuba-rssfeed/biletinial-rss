@@ -1,0 +1,68 @@
+
+name: Biletinial Film RSS Güncelle
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+
+  workflow_dispatch:
+
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  update-and-deploy:
+    runs-on: ubuntu-latest
+
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Repository indir
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Python kur
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Paketleri yükle
+        run: pip install -r requirements.txt
+
+      - name: Biletinial verilerini çek
+        run: python scraper.py
+
+      - name: Değişiklikleri kaydet
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/feed.xml docs/films.json docs/state.json
+          git diff --cached --quiet || (
+            git commit -m "RSS verilerini güncelle"
+            git push
+          )
+
+      - name: GitHub Pages yapılandır
+        uses: actions/configure-pages@v5
+
+      - name: RSS dosyalarını yayınla
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs
+
+      - name: GitHub Pages deploy
+        id: deployment
+        uses: actions/deploy-pages@v4
