@@ -1,293 +1,586 @@
 
+import re
 import json
 import hashlib
-import re
-import time
+import unicodedata
 from pathlib import Path
 from datetime import datetime, timezone
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from zoneinfo import ZoneInfo
 from email.utils import format_datetime
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
 import xml.etree.ElementTree as ET
 
 import requests
 from bs4 import BeautifulSoup
 
-BASE = "https://biletinial.com"
-CURRENT_URL = BASE + "/tr-tr/sinema/"
+
+# --------------------------------------------------
+# AYARLAR
+# --------------------------------------------------
+
 DOCS = Path("docs")
-STATE_FILE = DOCS / "state.json"
+DOCS.mkdir(exist_ok=True)
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; PersonalFilmRSS/1.0)"
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 Chrome/131.0 Safari/537.36"
+    ),
+    "Accept-Language": "tr-TR,tr;q=0.9,en;q=0.8"
 }
 
-NS = "http://search.yahoo.com/mrss/"
-ET.register_namespace("media", NS)
+BOX_OFFICE_URLS = [
+    "https://boxofficeturkiye.com/seanslar/sehir/istanbul-avrupa",
+    "https://boxofficeturkiye.com/seanslar/sehir/istanbul-asya",
+]
+
+BILETINIAL_URL = "https://biletinial.com/tr-tr/sinema/istanbul"
+
+BASE_URL = "https://fuba-rssfeed.github.io/biletinial-rss/"
+
+# İstanbul'da takip etmek istediğimiz salonlar.
+# Yeni salon eklemek için buraya isim ekleyebilirsin.
+SALONLAR = [
+    "atlas 1948",
+    "beyoğlu majestik",
+    "majestik",
+    "kadıköy sineması",
+    "akm yeşilçam",
+    "yeşilçam",
+    "caddebostan ckm",
+    "ing cinecity etiler",
+    "cinecity etiler",
+    "üsküdar nevçarşı",
+    "nevçarşı",
+    "alkazar",
+    "ibb beyoğlu sineması",
+    "sinematek",
+    "paribu cineverse akasya",
+    "akasya",
+    "paribu cineverse emaar",
+    "emaar",
+    "paribu cineverse zorlu",
+    "zorlu",
+    "cinematica metropol",
+    "metropol istanbul",
+    "babylon",
+]
+
+TIME_PATTERN = re.compile(
+    r"(?<!\d)(?:[01]?\d|2[0-3]):[0-5]\d(?!\d)"
+)
+
+MONTHS = {
+    "oca": 1, "şub": 2, "mar": 3, "nis": 4,
+    "may": 5, "haz": 6, "tem": 7, "ağu": 8,
+    "eyl": 9, "eki": 10, "kas": 11, "ara": 12
+}
+
+
+# --------------------------------------------------
+# YARDIMCI FONKSİYONLAR
+# --------------------------------------------------
+
+def normalize(text):
+    text = unicodedata.normalize("NFKD", text.lower())
+    text = "".join(
+        c for c in text if not unicodedata.combining(c)
+    )
+    text = text.replace("ı", "i")
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def get_soup(url):
     response = requests.get(
-        url, headers=HEADERS, timeout=30
+        url,
+        headers=HEADERS,
+        timeout=40
     )
     response.raise_for_status()
     return BeautifulSoup(response.text, "html.parser")
 
 
-def get_image(element):
-    if not element:
-        return ""
+def get_selected_date(soup):
+    """
+    Sayfada seçili tarih bulunabiliyorsa kullanır.
+    Bulunamazsa bugünün tarihini kullanır.
+    """
+    today = datetime.now(
+        ZoneInfo("Europe/Istanbul")
+    ).date()
 
-    for attr in ("data-src", "data-original", "src"):
-        value = element.get(attr)
-        if value and not value.startswith("data:"):
-            return urljoin(BASE, value)
+    for element in soup.select(
+        ".active, .selected, [aria-selected='true']"
+    ):
+        text = element.get_text(" ", strip=True).lower()
 
-    srcset = element.get("srcset")
-    if srcset:
-        return urljoin(BASE, srcset.split(",")[0].strip().split()[0])
+        match = re.search(
+            r"(\d{1,2})\s+([a-zçğıöşü]{3})",
+            text
+        )
 
-    return ""
+        if match:
+            day = int(match.group(1))
+            month = MONTHS.get(match.group(2)[:3])
+
+            if month:
+                year = today.year
+
+                if month < today.month - 6:
+                    year += 1
+
+                try:
+                    return today.replace(
+                        year=year,
+                        month=month,
+                        day=day
+                    ).isoformat()
+                except ValueError:
+                    pass
+
+    return today.isoformat()
 
 
-def find_upcoming_url(soup):
-    for a in soup.find_all("a", href=True):
-        text = a.get_text(" ", strip=True).lower()
+def is_target_venue(name):
+    normalized = normalize(name)
 
-        if "filmleri keşfet" in text or "yakında vizyona" in text:
-            return urljoin(BASE, a["href"])
+    return any(
+        normalize(salon) in normalized
+        for salon in SALONLAR
+    )
 
-    return None
 
+# --------------------------------------------------
+# BILETINIAL FILM LINKLERI
+# --------------------------------------------------
 
-def extract_movies(soup, category):
-    results = {}
+def get_biletinial_movies():
+    movies = {}
 
-    for heading in soup.find_all(["h2", "h3", "h4"]):
-        title = heading.get_text(" ", strip=True)
+    try:
+        soup = get_soup(BILETINIAL_URL)
 
-        if not title:
-            continue
-
-        link = heading.find_parent("a")
-
-        if not link:
+        for heading in soup.find_all(
+            ["h2", "h3", "h4"]
+        ):
             link = heading.find("a")
 
-        if not link or not link.get("href"):
-            continue
+            if not link or not link.get("href"):
+                continue
 
-        url = urljoin(BASE, link["href"])
+            title = link.get_text(" ", strip=True)
 
-        if urlparse(url).netloc not in (
-            "biletinial.com", "www.biletinial.com"
-        ):
-            continue
+            if not title:
+                continue
 
-        if url.rstrip("/") == CURRENT_URL.rstrip("/"):
-            continue
-
-        if url in results:
-            continue
-
-        image = ""
-        node = heading
-
-        for _ in range(5):
-            if node is None:
-                break
-
-            img = node.find("img")
-            if img:
-                image = get_image(img)
-                if image:
-                    break
-
-            node = node.parent
-
-        results[url] = {
-            "title": title,
-            "url": url,
-            "image": image,
-            "category": category,
-            "description": ""
-        }
-
-    return results
-
-
-def get_details(movie):
-    try:
-        soup = get_soup(movie["url"])
-
-        description = ""
-        image = movie["image"]
-
-        for attr in ("og:description", "description"):
-            meta = soup.find("meta", attrs={"property": attr})
-            if not meta:
-                meta = soup.find("meta", attrs={"name": attr})
-
-            if meta and meta.get("content"):
-                description = meta["content"].strip()
-                if description:
-                    break
-
-        og_image = soup.find(
-            "meta", attrs={"property": "og:image"}
-        )
-
-        if og_image and og_image.get("content"):
-            image = urljoin(movie["url"], og_image["content"])
-
-        return {
-            **movie,
-            "description": description,
-            "image": image
-        }
-
-    except Exception as error:
-        print("Detay alınamadı:", movie["title"], error)
-        return movie
-
-
-def load_state():
-    if STATE_FILE.exists():
-        try:
-            return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-
-    return {}
-
-
-def main():
-    DOCS.mkdir(exist_ok=True)
-
-    print("Biletinial taranıyor...")
-
-    soup = get_soup(CURRENT_URL)
-
-    movies = extract_movies(soup, "Vizyondaki Film")
-
-    upcoming_url = find_upcoming_url(soup)
-
-    if upcoming_url:
-        print("Yakında filmler:", upcoming_url)
-
-        try:
-            upcoming_soup = get_soup(upcoming_url)
-            upcoming = extract_movies(
-                upcoming_soup,
-                "Yakında Vizyona Girecek"
+            url = urljoin(
+                BILETINIAL_URL,
+                link["href"]
             )
-            movies.update(upcoming)
 
-        except Exception as error:
-            print("Yakında filmler alınamadı:", error)
-    else:
-        print("Yakında filmler bağlantısı bulunamadı.")
+            image = ""
 
-    if not movies:
-        raise RuntimeError(
-            "Hiç film bulunamadı. Eski RSS verileri korunuyor."
-        )
+            card = heading.parent
 
-    print("Bulunan film:", len(movies))
+            for _ in range(4):
+                if card is None:
+                    break
 
-    # Film detaylarını sınırlı eşzamanlılıkla al
-    detailed = {}
+                img = card.find("img")
 
-    with ThreadPoolExecutor(max_workers=4) as executor:
-        futures = {
-            executor.submit(get_details, movie): url
-            for url, movie in movies.items()
-        }
+                if img:
+                    image = (
+                        img.get("data-src")
+                        or img.get("src")
+                        or ""
+                    )
 
-        for future in as_completed(futures):
-            movie = future.result()
-            detailed[movie["url"]] = movie
+                    if image:
+                        image = urljoin(url, image)
+                        break
 
-    state = load_state()
-    now = datetime.now(timezone.utc)
+                card = card.parent
 
-    for url, movie in detailed.items():
-        guid = hashlib.sha256(
-            url.encode("utf-8")
-        ).hexdigest()
-
-        if guid not in state:
-            state[guid] = {
-                "first_seen": format_datetime(now)
+            movies[normalize(title)] = {
+                "title": title,
+                "url": url,
+                "image": image
             }
 
-        movie["guid"] = guid
-        movie["pubDate"] = state[guid]["first_seen"]
+        print(
+            "Biletinial film bağlantısı:",
+            len(movies)
+        )
 
-    # RSS oluştur
-    rss = ET.Element("rss", {"version": "2.0"})
+    except Exception as error:
+        print("Biletinial bağlantı hatası:", error)
+
+    return movies
+
+
+# --------------------------------------------------
+# BOX OFFICE SEANS VERİLERİ
+# --------------------------------------------------
+
+def scrape_boxoffice():
+    showings = []
+
+    for page_url in BOX_OFFICE_URLS:
+        print("Seans sayfası:", page_url)
+
+        try:
+            soup = get_soup(page_url)
+            selected_date = get_selected_date(soup)
+
+            current_venue = ""
+
+            headings = soup.find_all("h3")
+
+            for heading in headings:
+
+                link = heading.find("a", href=True)
+
+                # Bağlantısız H3: salon başlığı
+                if not link:
+                    possible_venue = heading.get_text(
+                        " ", strip=True
+                    )
+
+                    if possible_venue:
+                        current_venue = possible_venue
+
+                    continue
+
+                # Film başlığı
+                if not current_venue:
+                    continue
+
+                if not is_target_venue(current_venue):
+                    continue
+
+                title = link.get_text(
+                    " ", strip=True
+                )
+
+                if not title:
+                    continue
+
+                film_url = urljoin(
+                    page_url,
+                    link["href"]
+                )
+
+                # Sonraki H3 başlığına kadar film bilgilerini al.
+                parts = []
+                node = heading.next_elements
+
+                for element in node:
+                    if (
+                        getattr(element, "name", None)
+                        == "h3"
+                    ):
+                        break
+
+                    if isinstance(element, str):
+                        value = element.strip()
+
+                        if value:
+                            parts.append(value)
+
+                detail_text = " ".join(parts)
+
+                times = sorted(
+                    set(TIME_PATTERN.findall(detail_text))
+                )
+
+                # Gerçek saat yoksa kayıt oluşturma.
+                if not times:
+                    continue
+
+                showings.append({
+                    "title": title,
+                    "venue": current_venue,
+                    "date": selected_date,
+                    "times": times,
+                    "boxoffice_url": film_url,
+                    "source": "Box Office Türkiye",
+                    "detail": detail_text
+                })
+
+        except Exception as error:
+            print(
+                "Box Office sayfası okunamadı:",
+                page_url,
+                error
+            )
+
+    return showings
+
+
+# --------------------------------------------------
+# RSS OLUŞTURMA
+# --------------------------------------------------
+
+def make_guid(text):
+    return hashlib.sha256(
+        text.encode("utf-8")
+    ).hexdigest()
+
+
+def write_feed(filename, title, description, items):
+    rss = ET.Element("rss", version="2.0")
     channel = ET.SubElement(rss, "channel")
 
-    ET.SubElement(channel, "title").text = "Biletinial Film RSS"
-    ET.SubElement(channel, "link").text = CURRENT_URL
-    ET.SubElement(channel, "description").text = (
-        "Biletinial vizyondaki ve yakında vizyona girecek filmler"
-    )
+    ET.SubElement(channel, "title").text = title
+    ET.SubElement(channel, "link").text = BASE_URL
+    ET.SubElement(channel, "description").text = description
     ET.SubElement(channel, "language").text = "tr-TR"
-    ET.SubElement(channel, "lastBuildDate").text = format_datetime(now)
 
-    for movie in sorted(
-        detailed.values(),
-        key=lambda item: item["pubDate"],
-        reverse=True
-    ):
+    now = datetime.now(timezone.utc)
+
+    ET.SubElement(channel, "lastBuildDate").text = (
+        format_datetime(now)
+    )
+
+    for data in items:
         item = ET.SubElement(channel, "item")
 
-        ET.SubElement(item, "title").text = movie["title"]
-        ET.SubElement(item, "link").text = movie["url"]
-        ET.SubElement(item, "guid", {"isPermaLink": "false"}).text = (
-            movie["guid"]
+        ET.SubElement(item, "title").text = data["rss_title"]
+
+        ET.SubElement(item, "link").text = (
+            data.get("ticket_url")
+            or data["boxoffice_url"]
         )
-        ET.SubElement(item, "pubDate").text = movie["pubDate"]
 
-        ET.SubElement(item, "category").text = movie["category"]
+        ET.SubElement(
+            item,
+            "guid",
+            {"isPermaLink": "false"}
+        ).text = data["guid"]
 
-        description = movie["description"] or (
-            "Film detaylarını Biletinial sayfasında inceleyebilirsiniz."
+        ET.SubElement(item, "pubDate").text = (
+            format_datetime(now)
+        )
+
+        ET.SubElement(item, "category").text = data["venue"]
+
+        description = (
+            f"Film: {data['title']}\n"
+            f"Salon: {data['venue']}\n"
+            f"Tarih: {data['date']}\n"
+        )
+
+        if data.get("times"):
+            description += (
+                "Seanslar: "
+                + ", ".join(data["times"])
+                + "\n"
+            )
+
+        if data.get("image"):
+            description += (
+                "Afiş: " + data["image"] + "\n"
+            )
+
+        description += (
+            "Kaynak: Box Office Türkiye\n"
         )
 
         ET.SubElement(item, "description").text = description
 
-        if movie["image"]:
+        if data.get("image"):
             ET.SubElement(
-                item, f"{{{NS}}}thumbnail",
-                {"url": movie["image"]}
+                item,
+                "enclosure",
+                {
+                    "url": data["image"],
+                    "type": "image/jpeg"
+                }
             )
 
-    tree = ET.ElementTree(rss)
-    tree.write(
-        DOCS / "feed.xml",
+    ET.ElementTree(rss).write(
+        DOCS / filename,
         encoding="utf-8",
         xml_declaration=True
     )
 
-    # JSON oluştur
+    print(filename, "oluşturuldu:", len(items))
+
+
+# --------------------------------------------------
+# ANA PROGRAM
+# --------------------------------------------------
+
+def main():
+    print("İstanbul sinema RSS sistemi başlıyor.")
+
+    biletinial_movies = get_biletinial_movies()
+    showings = scrape_boxoffice()
+
+    if not showings:
+        raise RuntimeError(
+            "Hiç seans bulunamadı. "
+            "Eski RSS dosyaları korunuyor."
+        )
+
+    enriched = []
+
+    for showing in showings:
+        film = biletinial_movies.get(
+            normalize(showing["title"]),
+            {}
+        )
+
+        showing["ticket_url"] = film.get("url", "")
+        showing["image"] = film.get("image", "")
+
+        enriched.append(showing)
+
+    # A: Her seans ayrı kayıt
+    session_items = []
+
+    for showing in enriched:
+        for clock in showing["times"]:
+
+            unique = (
+                showing["venue"]
+                + "|"
+                + showing["title"]
+                + "|"
+                + showing["date"]
+                + "|"
+                + clock
+            )
+
+            session_items.append({
+                **showing,
+                "rss_title": (
+                    showing["venue"]
+                    + " — "
+                    + showing["title"]
+                    + " — "
+                    + clock
+                ),
+                "times": [clock],
+                "guid": make_guid(unique)
+            })
+
+    session_items.sort(
+        key=lambda x: (
+            x["date"],
+            x["times"][0],
+            x["venue"]
+        )
+    )
+
+    # B: Film + salon başına tek kayıt
+    grouped = {}
+
+    for showing in enriched:
+        key = (
+            normalize(showing["venue"]),
+            normalize(showing["title"]),
+            showing["date"]
+        )
+
+        if key not in grouped:
+            grouped[key] = {
+                **showing,
+                "times": []
+            }
+
+        grouped[key]["times"].extend(
+            showing["times"]
+        )
+
+    film_items = []
+
+    for key, showing in grouped.items():
+        showing["times"] = sorted(
+            set(showing["times"])
+        )
+
+        showing["rss_title"] = (
+            showing["venue"]
+            + " — "
+            + showing["title"]
+        )
+
+        showing["guid"] = make_guid(
+            "|".join(key)
+        )
+
+        film_items.append(showing)
+
+    film_items.sort(
+        key=lambda x: (
+            x["date"],
+            x["venue"],
+            x["title"]
+        )
+    )
+
+    # Birleşik akış
+    write_feed(
+        "feed.xml",
+        "İstanbul Bağımsız Sinema",
+        "İstanbul salonlarındaki tüm takip edilen seanslar",
+        session_items
+    )
+
+    write_feed(
+        "seanslar.xml",
+        "İstanbul Sinema - Seans Bazlı",
+        "Her seans ayrı RSS kaydı",
+        session_items
+    )
+
+    write_feed(
+        "filmler.xml",
+        "İstanbul Sinema - Film Bazlı",
+        "Her film ve salon için tek RSS kaydı",
+        film_items
+    )
+
+    # Kaynak doğrulaması yapılana kadar yanlış
+    # dağıtım etiketi vermemek için boş akışlar.
+    write_feed(
+        "baskasinema.xml",
+        "Başka Sinema İstanbul",
+        "Doğrulanmış Başka Sinema gösterimleri",
+        []
+    )
+
+    write_feed(
+        "mubi-dagitim.xml",
+        "MUBI Dağıtım İstanbul",
+        "Doğrulanmış MUBI dağıtımlı film gösterimleri",
+        []
+    )
+
+    write_feed(
+        "mubi-ozel.xml",
+        "MUBI Özel Gösterimler",
+        "Doğrulanmış MUBI özel gösterimleri",
+        []
+    )
+
+    # JSON
     (DOCS / "films.json").write_text(
         json.dumps(
-            list(detailed.values()),
+            enriched,
             ensure_ascii=False,
             indent=2
         ),
         encoding="utf-8"
     )
 
-    STATE_FILE.write_text(
-        json.dumps(state, ensure_ascii=False, indent=2),
-        encoding="utf-8"
-    )
-
-    print("RSS başarıyla oluşturuldu.")
-    print("Film sayısı:", len(detailed))
+    print("--------------------------------")
+    print("Toplam salon/film kaydı:", len(enriched))
+    print("Toplam ayrı seans:", len(session_items))
+    print("Toplam film/salon kaydı:", len(film_items))
+    print("RSS dosyaları hazır.")
+    print("--------------------------------")
 
 
 if __name__ == "__main__":
