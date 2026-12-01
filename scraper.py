@@ -377,9 +377,12 @@ def write_feed(filename, title, description, items):
                 + "\n"
             )
 
-        if data.get("image"):
-            description += (
-                "Afiş: " + data["image"] + "\n"
+        image = data.get("image", "")
+
+if image and not image.lower().split("?")[0].endswith(".svg"):
+    description += (
+        "Afiş: " + image + "\n"
+    )
             )
 
         description += (
@@ -388,15 +391,16 @@ def write_feed(filename, title, description, items):
 
         ET.SubElement(item, "description").text = description
 
-        if data.get("image"):
-            ET.SubElement(
-                item,
-                "enclosure",
-                {
-                    "url": data["image"],
-                    "type": "image/jpeg"
-                }
-            )
+        if image and not image.lower().split("?")[0].endswith(".svg"):
+    if image.lower().split("?")[0].endswith((".jpg", ".jpeg", ".png", ".webp")):
+        ET.SubElement(
+            item,
+            "enclosure",
+            {
+                "url": image,
+                "type": "image/jpeg"
+            }
+        )
 
     ET.ElementTree(rss).write(
         DOCS / filename,
